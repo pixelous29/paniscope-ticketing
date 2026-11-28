@@ -2200,3 +2200,6 @@ exports.createTicketFromPani = functions.https.onRequest(async (req, res) => {
     return res.status(500).json({ status: "error", message: "Erreur interne lors de la création du ticket." });
   }
 });
+
+// Analyse IA des tickets (voir aiAnalysis.js et implementation_plan.md)
+Object.assign(exports, require("./aiAnalysis"));

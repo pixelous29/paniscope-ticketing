@@ -84,12 +84,27 @@ service cloud.firestore {
       match /private/{docId} {
         allow read, write: if isManager() || isDeveloper();
       }
+
+      // Analyses IA : lecture réservée au personnel, écriture par les Cloud Functions uniquement.
+      // Seule exception : chaque membre du personnel peut donner (ou retirer) son propre avis.
+      match /aiAnalyses/{runId} {
+        allow read: if isManager() || isDeveloper();
+        allow update: if (isManager() || isDeveloper()) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['feedback']) &&
+          request.resource.data.get('feedback', {}).diff(resource.data.get('feedback', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+          request.resource.data.get('feedback', {}).get(request.auth.uid, 'useful') in ['useful', 'notUseful'];
+      }
     }
 
     // Rules pour la collection companies
     match /companies/{domain} {
       allow read: if isSignedIn();
       allow write: if isManager();
+    }
+
+    // Dépôts GitLab de chaque société : réservé au personnel (jamais lisible par un client)
+    match /companyRepos/{domain} {
+      allow read, write: if isManager() || isDeveloper();
     }
   }
 }
