@@ -1240,6 +1240,23 @@ exports.notifyClientOnNewMessage = functions.firestore
     // CAS 1 : NOUVEAU MESSAGE (Le manager a répondu)
     if (afterConv.length > beforeConv.length) {
       const newMessage = afterConv[afterConv.length - 1];
+      const newMessages = afterConv.slice(beforeConv.length);
+
+      const hasClientValidation = newMessages.some(m =>
+        m.isValidation === true ||
+        (m.author === "Client" && /(?:validation client|valid[ée] les (?:travaux|prestations))/i.test(m.text || ""))
+      ) || (afterData.clientValidated === true && beforeData.clientValidated !== true);
+
+      const isClosedStatus = afterData.status === "Ticket Clôturé" || afterData.status === "Clôturé" || afterData.status === "CLOSED";
+      const isStatusClosure = isClosedStatus &&
+        (beforeData.status !== "Ticket Clôturé" && beforeData.status !== "Clôturé" && beforeData.status !== "CLOSED");
+
+      const hasClosureMessage = newMessages.some(m =>
+        m.isClosure === true ||
+        /(?:cl[ôo]tur[ée]|cl[ôo]ture)/i.test(m.text || "")
+      );
+
+      const isClosureEvent = isClosedStatus || isStatusClosure || hasClosureMessage || afterData.autoClosed === true || afterData.clientValidated === true;
 
       // --- NOUVELLE LOGIQUE : NOTIFICATION AUX DÉVELOPPEURS ASSIGNÉS ---
       const assignedTo = afterData.assignedTo && Array.isArray(afterData.assignedTo) ? afterData.assignedTo : [];
@@ -1251,20 +1268,29 @@ exports.notifyClientOnNewMessage = functions.firestore
           const ticketUrl = `${APP_BASE_URL}/dev/ticket/${ticketId}`;
           const authorName = newMessage.displayName || newMessage.author || "Un utilisateur";
 
-          // On récupère les emails des développeurs assignés
-          const devsQuery = await db.collection("users").where("role", "==", "developer").get();
+          // On récupère les membres de l'équipe assignés (développeurs, managers, admins)
+          const devsQuery = await db.collection("users").where("role", "in", ["developer", "manager", "admin"]).get();
           const devsToNotify = [];
 
           devsQuery.forEach(doc => {
             const devData = doc.data();
             const devName = devData.displayName || devData.firstName || devData.email;
             
-            // Si le dev est assigné ET qu'il n'est pas l'auteur du message, on l'ajoute
+            // Si le membre est assigné ET qu'il n'est pas l'auteur du message, on l'ajoute
             if (assignedTo.includes(devName) && devData.email) {
               const authorMatchesDev = (newMessage.uid && newMessage.uid === doc.id) || (authorName === devName);
               if (!authorMatchesDev) {
+                // Règle 1 : Clôture (automatique 48h, manager ou client) - si notifyOnClose est désactivé, aucun mail
+                if (isClosureEvent && devData.emailNotifications && devData.emailNotifications.notifyOnClose === false) {
+                  console.log(`[PREFERENCES] Notification de clôture désactivée par ${devName} (${devData.email})`);
+                  return;
+                }
                 if (devData.emailNotifications && devData.emailNotifications.notifyOnAssignedMessage === false) {
-                  console.log(`[PREFERENCES] Notification de message sur ticket assigné désactivée par le dev ${devName}`);
+                  console.log(`[PREFERENCES] Notification de message sur ticket assigné désactivée par ${devName}`);
+                  return;
+                }
+                if (hasClientValidation && devData.emailNotifications && devData.emailNotifications.notifyOnClientValidation === false) {
+                  console.log(`[PREFERENCES] Notification de validation client désactivée par ${devName}`);
                   return;
                 }
                 devsToNotify.push({ email: devData.email, name: devName });
@@ -1457,7 +1483,7 @@ ${messageText}
             error,
           );
         }
-      } else if (newMessage.author === "Client") {
+      } else if (newMessage.author === "Client" || hasClientValidation) {
         console.log(`Nouveau message du client sur le ticket ${ticketId}. Préparation de l'email managers...`);
         
         try {
@@ -1477,6 +1503,14 @@ ${messageText}
                 if (adminUserData.emailNotifications && adminUserData.emailNotifications.notifyOnClientMessage === false) {
                   shouldSendManagerEmail = false;
                   console.log(`[PREFERENCES] Notification de message client désactivée par le manager (${adminEmail})`);
+                }
+                if (hasClientValidation && adminUserData.emailNotifications && adminUserData.emailNotifications.notifyOnClientValidation === false) {
+                  shouldSendManagerEmail = false;
+                  console.log(`[PREFERENCES] Notification de validation client désactivée par le manager (${adminEmail})`);
+                }
+                if (isClosureEvent && adminUserData.emailNotifications && adminUserData.emailNotifications.notifyOnClose === false) {
+                  shouldSendManagerEmail = false;
+                  console.log(`[PREFERENCES] Notification de clôture désactivée par le manager (${adminEmail})`);
                 }
               }
             } catch (prefErr) {
@@ -1557,12 +1591,7 @@ ${messageText}
           }
         }
 
-        if (!clientEmail) {
-          console.warn(
-            `Impossible de trouver l'email du client pour la clôture du ticket ${ticketId}`,
-          );
-          return;
-        }
+        let shouldSendClientEmail = !!clientEmail;
 
         if (afterData.clientUid) {
           const userDoc = await db
@@ -1572,9 +1601,24 @@ ${messageText}
           if (userDoc.exists) {
             const clientData = userDoc.data();
             if (clientData.emailNotifications && clientData.emailNotifications.notifyOnClose === false) {
-              console.log(`[PREFERENCES] Notification de clôture de ticket désactivée par le client (${clientEmail})`);
-              return;
+              console.log(`[PREFERENCES] Notification de clôture de ticket désactivée par clientUid (${afterData.clientUid})`);
+              shouldSendClientEmail = false;
             }
+          }
+        }
+
+        if (shouldSendClientEmail && clientEmail) {
+          try {
+            const userQuery = await db.collection("users").where("email", "==", clientEmail.toLowerCase().trim()).limit(1).get();
+            if (!userQuery.empty) {
+              const clientData = userQuery.docs[0].data();
+              if (clientData.emailNotifications && clientData.emailNotifications.notifyOnClose === false) {
+                console.log(`[PREFERENCES] Notification de clôture de ticket désactivée par email (${clientEmail})`);
+                shouldSendClientEmail = false;
+              }
+            }
+          } catch (e) {
+            console.warn("Erreur vérif email client closure:", e.message);
           }
         }
 
@@ -1607,7 +1651,12 @@ ${messageText}
         }
 
         const isAutoClosed = afterData.autoClosed === true;
-        const closureBannerHtml = isAutoClosed
+        const isClientValidated = afterData.clientValidated === true;
+        const closureBannerHtml = isClientValidated
+          ? `<div style="background-color: #f0fff4; border-left: 4px solid #28a745; padding: 15px; margin: 20px 0;">
+                <p style="margin: 0; color: #155724; font-weight: 500;">✅ Vous avez validé les prestations. Tout étant conforme, votre ticket a été clôturé.</p>
+              </div>`
+          : isAutoClosed
           ? `<div style="background-color: #f0fff4; border-left: 4px solid #28a745; padding: 15px; margin: 20px 0;">
                 <p style="margin: 0; color: #155724; font-weight: 500;">✅ En l'absence de retour de votre part sous 48h suite à notre dernière réponse, votre demande a été considérée comme résolue et votre ticket est maintenant clôturé.</p>
               </div>`
@@ -1615,7 +1664,9 @@ ${messageText}
                 <p style="margin: 0; color: #155724; font-weight: 500;">✅ Votre demande a été traitée et le ticket est maintenant clos.</p>
               </div>`;
 
-        const closureTextBanner = isAutoClosed
+        const closureTextBanner = isClientValidated
+          ? `✅ Vous avez validé les prestations. Tout étant conforme, votre ticket a été clôturé.`
+          : isAutoClosed
           ? `✅ En l'absence de retour de votre part sous 48h suite à notre dernière réponse, votre demande a été considérée comme résolue et votre ticket est maintenant clôturé.`
           : `✅ Votre demande a été traitée et le ticket est maintenant clos.`;
 
@@ -1638,27 +1689,51 @@ ${messageText}
             </div>
           `;
 
+        const cleanCc = [];
+        if (afterData.ccEmails && afterData.ccEmails.length > 0) {
+          for (const ccEmail of afterData.ccEmails) {
+            if (ccEmail === fromEmail) continue;
+            if (shouldSendClientEmail && ccEmail === clientEmail) continue;
+            try {
+              const uQuery = await db.collection("users").where("email", "==", ccEmail.toLowerCase().trim()).get();
+              if (!uQuery.empty) {
+                const uData = uQuery.docs[0].data();
+                if (uData.emailNotifications && uData.emailNotifications.notifyOnClose === false) {
+                  console.log(`[PREFERENCES] Notification de clôture désactivée par CC (${ccEmail})`);
+                  continue;
+                }
+              }
+            } catch (prefErr) {
+              console.warn("Erreur vérif préférences CC:", prefErr.message);
+            }
+            cleanCc.push(ccEmail);
+          }
+        }
+
+        if (!shouldSendClientEmail && cleanCc.length === 0) {
+          console.log(`[PREFERENCES] Clôture ticket ${ticketId} : aucun destinataire restant (toutes notifications de clôture désactivées).`);
+          return;
+        }
+
+        const primaryTo = shouldSendClientEmail ? clientEmail : cleanCc[0];
+        const remainingCc = shouldSendClientEmail ? cleanCc : cleanCc.slice(1);
+
         const closeMailOptions = {
           from: `"Support Paniscope" <${fromEmail}>`,
-          to: clientEmail,
+          to: primaryTo,
           subject: `Re: [Ticket #${ticketId}] ${ticketSubject}`,
           html: emailHtml,
           text: `Bonjour,\n\nLe statut de votre ticket #${ticketId} (${ticketSubject}) vient de passer à Clôturé.\n\n${closureTextBanner}${initialMessageRawText}\n\nVous pouvez consulter votre ticket en ligne : ${APP_BASE_URL}/ticket/${ticketId}\n\nSi vous avez une nouvelle demande, veuillez ouvrir un nouveau ticket.\n\nL'équipe Support Paniscope.`,
         };
 
-        if (afterData.ccEmails && afterData.ccEmails.length > 0) {
-          const cleanCc = afterData.ccEmails.filter(
-            (email) => email !== clientEmail,
-          );
-          if (cleanCc.length > 0) {
-            closeMailOptions.cc = cleanCc.join(",");
-          }
+        if (remainingCc.length > 0) {
+          closeMailOptions.cc = remainingCc.join(",");
         }
 
         await smtpTransporter.sendMail(closeMailOptions);
 
         console.log(
-          `✅ Email de clôture envoyé avec succès au client ${clientEmail} ${afterData.ccEmails && afterData.ccEmails.length > 0 ? `et CC (${afterData.ccEmails.join(", ")}) ` : ""}(Ticket ${ticketId})`,
+          `✅ Email de clôture envoyé avec succès à ${primaryTo} ${remainingCc.length > 0 ? `et CC (${remainingCc.join(", ")}) ` : ""}(Ticket ${ticketId})`,
         );
       } catch (error) {
         console.error(
