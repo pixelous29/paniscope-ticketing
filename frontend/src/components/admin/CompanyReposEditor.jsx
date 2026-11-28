@@ -20,12 +20,13 @@ export default function CompanyReposEditor({ repos, onChange }) {
           <Form.Control
             type="text"
             placeholder="paniscope/groupe/projet ou URL GitLab"
+            autoFocus={!repo.path}
             value={repo.path}
             onChange={(e) => updateRepo(index, 'path', e.target.value)}
             onBlur={(e) => updateRepo(index, 'path', normalizeRepoPath(e.target.value))}
           />
           <Form.Select
-            style={{ maxWidth: '170px' }}
+            style={{ flex: '0 0 200px' }}
             value={repo.type}
             onChange={(e) => updateRepo(index, 'type', e.target.value)}
           >
