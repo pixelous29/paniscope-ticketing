@@ -61,14 +61,17 @@ service cloud.firestore {
       );
       
       // Création : Autoriser la création avec les nouveaux champs
-      allow create: if isSignedIn() && (
+      allow create: if isSignedIn() && !('internalNotes' in request.resource.data) && (
         isManager() ||
         isDeveloper() ||
         request.resource.data.clientUid == request.auth.uid
       );
       
-      // Mise à jour :
+      // Mise à jour : l'ancien champ internalNotes ne peut plus être que supprimé (notes dans /private)
       allow update: if isSignedIn() && (
+        !('internalNotes' in request.resource.data) ||
+        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['internalNotes'])
+      ) && (
         (request.auth.uid == resource.data.clientUid) ||
         (getUserData().companyDomain != null && getUserData().companyDomain == resource.data.companyDomain) ||
         isManager() ||
