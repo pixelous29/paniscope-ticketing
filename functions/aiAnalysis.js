@@ -1,0 +1,222 @@
+/**
+ * ANALYSE IA DES TICKETS
+ * Crée les analyses (tickets/{id}/aiAnalyses/{runId}), déclenche le pipeline GitLab
+ * paniscope/ai-support-analyst et reçoit son résultat. Voir implementation_plan.md.
+ *
+ * Variables (functions/.env, jamais versionné) :
+ *   GITLAB_BASE_URL, GITLAB_ANALYST_PROJECT_ID, GITLAB_TRIGGER_TOKEN, GITLAB_ANALYST_REF, AI_ANALYST_SECRET
+ */
+const functions = require("firebase-functions/v1");
+const admin = require("firebase-admin");
+const axios = require("axios");
+const crypto = require("crypto");
+const { FieldValue } = require("firebase-admin/firestore");
+
+const db = admin.firestore();
+const STALE_RUN_MS = 30 * 60 * 1000; // une analyse « en cours » depuis plus de 30 min est considérée échouée
+
+const analysesRef = (ticketId) => db.collection("tickets").doc(ticketId).collection("aiAnalyses");
+
+// Ticket créé par l'équipe via « Nouveau ticket interne » : ni compte client, ni e-mail client.
+const isInternalTicket = (ticket) => !ticket.clientUid && !ticket.clientEmail;
+
+const toIso = (value) => (value && value.toDate ? value.toDate().toISOString() : value || null);
+
+const messageRole = (msg) => (msg.author === "Client" ? "client" : msg.author === "Système" ? "system" : "staff");
+
+const toMessage = (msg) => ({
+  author: msg.displayName || msg.author || null,
+  role: messageRole(msg),
+  timestamp: toIso(msg.timestamp),
+  text: msg.text || "",
+  attachmentUrls: msg.attachmentUrls || (msg.attachmentUrl ? [msg.attachmentUrl] : []),
+});
+
+// Comparaison du secret partagé à temps constant (même mécanisme que createTicketFromPani).
+const isAuthorizedAnalyst = (req) => {
+  const expected = String(process.env.AI_ANALYST_SECRET || "").trim();
+  const provided = String(req.get("x-ai-analyst-secret") || "").trim();
+  if (!expected || !provided) return false;
+  return crypto.timingSafeEqual(
+    crypto.createHash("sha256").update(expected).digest(),
+    crypto.createHash("sha256").update(provided).digest(),
+  );
+};
+
+// Identifiant transmis à GitLab : « numéroTicket~idAnalyse », pour retrouver l'analyse sans index global.
+const externalRunId = (ticketId, docId) => `${ticketId}~${docId}`;
+
+const findRun = async (runId) => {
+  const [ticketId, docId] = String(runId).split("~");
+  if (!ticketId || !docId || !/^[A-Za-z0-9_-]+$/.test(ticketId + docId)) return null;
+  const snap = await analysesRef(ticketId).doc(docId).get();
+  return snap.exists ? snap : null;
+};
+
+// Crée une analyse « en attente » puis déclenche le pipeline GitLab avec le seul identifiant.
+async function startAnalysis(ticketId, trigger, requestedBy, runRef = analysesRef(ticketId).doc()) {
+  const runId = externalRunId(ticketId, runRef.id);
+  await runRef.set({
+    runId,
+    ticketId,
+    status: "queued",
+    trigger,
+    requestedBy: requestedBy || null,
+    createdAt: FieldValue.serverTimestamp(),
+    error: null,
+  });
+
+  const baseUrl = String(process.env.GITLAB_BASE_URL || "").replace(/\/+$/, "");
+  const projectId = process.env.GITLAB_ANALYST_PROJECT_ID;
+  const token = process.env.GITLAB_TRIGGER_TOKEN;
+  if (!baseUrl || !projectId || !token) {
+    await runRef.update({ status: "failed", error: "Configuration GitLab incomplète côté outil de tickets." });
+    return runId;
+  }
+
+  try {
+    const params = new URLSearchParams({
+      "token": token,
+      "ref": process.env.GITLAB_ANALYST_REF || "develop",
+      "variables[RUN_ID]": runId,
+      "variables[TICKET_ID]": ticketId,
+    });
+    const { data } = await axios.post(`${baseUrl}/api/v4/projects/${encodeURIComponent(projectId)}/trigger/pipeline`, params, { timeout: 15000 });
+    await runRef.update({ pipelineUrl: data.web_url || null });
+  } catch (error) {
+    console.error(`[IA] Déclenchement du pipeline impossible (ticket ${ticketId}) :`, error.message);
+    await runRef.update({ status: "failed", error: `Déclenchement du pipeline impossible : ${error.message}` });
+  }
+  return runId;
+}
+
+/**
+ * Analyse automatique à la création d'un ticket client (jamais pour un ticket interne).
+ * L'identifiant de l'analyse est dérivé de l'événement : une relance de Firebase ne crée pas de doublon.
+ */
+exports.requestAiAnalysisOnTicketCreate = functions.firestore
+  .document("tickets/{ticketId}")
+  .onCreate(async (snap, context) => {
+    const ticket = snap.data();
+    if (isInternalTicket(ticket)) return null;
+    const runRef = analysesRef(context.params.ticketId).doc(`auto-${context.eventId}`.replace(/[^A-Za-z0-9_-]/g, ""));
+    if ((await runRef.get()).exists) return null;
+    // Laisse au client le temps d'écrire la conversation (même délai que notifyManagersOnNewTicket)
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await startAnalysis(context.params.ticketId, "auto", null, runRef);
+    return null;
+  });
+
+/**
+ * Bouton « Analyser avec l'IA » / « Relancer l'analyse » (managers et développeurs).
+ */
+exports.requestAiAnalysis = functions.https.onCall(async (data, context) => {
+  if (!context.auth) {
+    throw new functions.https.HttpsError("unauthenticated", "Vous devez être connecté.");
+  }
+  const caller = await db.collection("users").doc(context.auth.uid).get();
+  if (!caller.exists || !["manager", "developer"].includes(caller.data().role)) {
+    throw new functions.https.HttpsError("permission-denied", "Réservé à l'équipe Paniscope.");
+  }
+  const ticketId = String((data && data.ticketId) || "");
+  if (!ticketId || !(await db.collection("tickets").doc(ticketId).get()).exists) {
+    throw new functions.https.HttpsError("not-found", "Ticket introuvable.");
+  }
+
+  // Une seule analyse à la fois par ticket ; une analyse bloquée depuis 30 min est marquée échouée.
+  const pending = await analysesRef(ticketId).where("status", "in", ["queued", "running"]).get();
+  for (const run of pending.docs) {
+    const createdAt = run.data().createdAt;
+    if (createdAt && Date.now() - createdAt.toMillis() > STALE_RUN_MS) {
+      await run.ref.update({ status: "failed", error: "Analyse sans réponse depuis plus de 30 minutes." });
+    } else {
+      throw new functions.https.HttpsError("already-exists", "Une analyse est déjà en cours sur ce ticket.");
+    }
+  }
+
+  const runId = await startAnalysis(ticketId, "manual", context.auth.uid);
+  return { runId };
+});
+
+/**
+ * Appelé par le pipeline GitLab : renvoie le contexte d'UNE analyse (ticket, notes, dépôts).
+ */
+exports.aiAnalysisContext = functions.https.onRequest(async (req, res) => {
+  if (req.method !== "GET") return res.status(405).json({ error: "Méthode non autorisée." });
+  if (!isAuthorizedAnalyst(req)) return res.status(401).json({ error: "Non autorisé." });
+
+  const runDoc = await findRun(String(req.query.runId || ""));
+  if (!runDoc) return res.status(404).json({ error: "Analyse introuvable." });
+  if (!["queued", "running"].includes(runDoc.data().status)) {
+    return res.status(409).json({ error: "Analyse déjà terminée." });
+  }
+
+  const ticketId = runDoc.data().ticketId;
+  const ticketSnap = await db.collection("tickets").doc(ticketId).get();
+  if (!ticketSnap.exists) return res.status(404).json({ error: "Ticket introuvable." });
+  const ticket = ticketSnap.data();
+
+  const privateSnap = await db.doc(`tickets/${ticketId}/private/internal`).get();
+  const internalNotes = privateSnap.exists ? privateSnap.data().internalNotes || [] : [];
+
+  let repos = [];
+  if (ticket.companyDomain) {
+    const reposSnap = await db.collection("companyRepos").doc(ticket.companyDomain).get();
+    repos = reposSnap.exists ? reposSnap.data().repos || [] : [];
+  }
+  // Avec dépôts, ou ticket interne (souche seul) : analyse du code. Sinon : tri simple.
+  const scope = repos.length > 0 || isInternalTicket(ticket) ? "code" : "triage";
+
+  await runDoc.ref.update({ status: "running", startedAt: FieldValue.serverTimestamp() });
+
+  return res.json({
+    runId: runDoc.data().runId,
+    ticketId,
+    scope,
+    repos,
+    ticket: {
+      id: ticketId,
+      subject: ticket.subject || "",
+      type: ticket.type || null,
+      priority: ticket.priority || null,
+      companyName: ticket.clientName || null,
+      createdAt: toIso(ticket.submittedAt),
+      messages: (ticket.conversation || []).map(toMessage),
+      internalNotes: internalNotes.map(toMessage),
+    },
+  });
+});
+
+/**
+ * Appelé par le pipeline GitLab : enregistre le résultat (ou l'échec) d'une analyse.
+ */
+exports.aiAnalysisResult = functions.https.onRequest(async (req, res) => {
+  if (req.method !== "POST") return res.status(405).json({ error: "Méthode non autorisée." });
+  if (!isAuthorizedAnalyst(req)) return res.status(401).json({ error: "Non autorisé." });
+
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const runDoc = await findRun(String(body.runId || ""));
+  if (!runDoc) return res.status(404).json({ error: "Analyse introuvable." });
+  if (!["queued", "running"].includes(runDoc.data().status)) {
+    return res.status(409).json({ error: "Analyse déjà terminée." });
+  }
+
+  const meta = body.meta && typeof body.meta === "object" ? body.meta : {};
+  const update = {
+    status: body.status === "done" ? "done" : "failed",
+    finishedAt: FieldValue.serverTimestamp(),
+    model: meta.model || null,
+    promptVersion: meta.promptVersion || null,
+    authMode: meta.authMode || null,
+    repos: Array.isArray(meta.repos) ? meta.repos : [],
+    costUsd: typeof meta.costUsd === "number" ? meta.costUsd : null,
+    turns: typeof meta.turns === "number" ? meta.turns : null,
+    durationMs: typeof meta.durationMs === "number" ? meta.durationMs : null,
+    error: body.status === "done" ? null : String(body.error || "Erreur inconnue").slice(0, 1000),
+  };
+  if (meta.pipelineUrl) update.pipelineUrl = meta.pipelineUrl;
+  if (body.status === "done" && body.result && typeof body.result === "object") update.result = body.result;
+
+  await runDoc.ref.update(update);
+  return res.json({ status: "ok" });
+});
