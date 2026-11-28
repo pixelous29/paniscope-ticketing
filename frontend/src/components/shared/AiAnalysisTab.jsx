@@ -14,7 +14,7 @@ const CODE = { backgroundColor: '#212529', color: '#f8f9fa', fontSize: '0.8rem',
 const Section = ({ title, children }) => (
   <div className="mb-3">
     <div className="fw-semibold mb-1" style={{ color: '#212529' }}>{title}</div>
-    <div style={{ color: '#212529' }}>{children}</div>
+    <div style={{ color: '#212529', whiteSpace: 'pre-line' }}>{children}</div>
   </div>
 );
 
@@ -63,7 +63,7 @@ function AnalysisResult({ run }) {
       )}
 
       <Section title={`Correctif : ${AI_LABELS.fixTarget[r.fix?.target] || r.fix?.target}`}>
-        <p className="mb-2">{r.fix?.explanation}</p>
+        <p className="mb-2" style={{ whiteSpace: 'pre-line' }}>{r.fix?.explanation}</p>
         {r.fix?.diff && <pre className="p-3 rounded" style={CODE}>{r.fix.diff}</pre>}
       </Section>
 
