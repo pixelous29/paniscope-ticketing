@@ -8,6 +8,7 @@ import { STATUS } from '../../constants/status';
 import { TICKET_TYPE } from '../../constants/type';
 import { Form, Button, FloatingLabel, Spinner, Alert, Dropdown, Badge } from 'react-bootstrap';
 import MultiImageUpload from '../../components/shared/MultiImageUpload';
+import { internalNotesRef } from '../../utils/internalNotes';
 
 export default function NewManagerTicketPage() {
   const { currentUser, userRole } = useAuth();
@@ -164,10 +165,9 @@ export default function NewManagerTicketPage() {
         initialMessage.attachmentUrls = attachmentUrls;
       }
 
-      ticketData.internalNotes = [initialMessage];
-
       const docRef = doc(db, "tickets", nextIdStr);
       await setDoc(docRef, ticketData);
+      await setDoc(internalNotesRef(nextIdStr), { internalNotes: [initialMessage] });
       
       if (userRole === 'developer') {
         navigate('/dev');

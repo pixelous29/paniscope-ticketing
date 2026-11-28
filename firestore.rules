@@ -76,6 +76,11 @@ service cloud.firestore {
       );
       
       allow delete: if isManager();
+
+      // Notes internes : réservées au personnel Paniscope, jamais lisibles par un client
+      match /private/{docId} {
+        allow read, write: if isManager() || isDeveloper();
+      }
     }
 
     // Rules pour la collection companies

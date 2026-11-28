@@ -1750,17 +1750,21 @@ ${messageText}
  * et notifie les membres de l'équipe taggués avec @[Nom].
  */
 exports.notifyTeamOnInternalMention = functions.firestore
-  .document("tickets/{ticketId}")
-  .onUpdate(async (change, context) => {
+  .document("tickets/{ticketId}/private/{docId}")
+  .onWrite(async (change, context) => {
     const ticketId = context.params.ticketId;
-    const beforeData = change.before.data();
-    const afterData = change.after.data();
+    // Création (nouveau ticket interne, migration) ou suppression : pas de notification
+    if (!change.before.exists || !change.after.exists) return null;
 
-    const beforeNotes = beforeData.internalNotes || [];
-    const afterNotes = afterData.internalNotes || [];
+    const beforeNotes = change.before.data().internalNotes || [];
+    const afterNotes = change.after.data().internalNotes || [];
+
+    // Identifie une note par auteur + date, pour ignorer les notes déjà présentes (migration, édition)
+    const noteKey = (n) => `${n.uid || n.author}|${n.timestamp && n.timestamp.toMillis ? n.timestamp.toMillis() : n.timestamp}`;
+    const beforeKeys = new Set(beforeNotes.map(noteKey));
 
     // Si une nouvelle note interne a été ajoutée
-    if (afterNotes.length > beforeNotes.length) {
+    if (afterNotes.length > beforeNotes.length && !beforeKeys.has(noteKey(afterNotes[afterNotes.length - 1]))) {
       const newNote = afterNotes[afterNotes.length - 1];
       const messageText = newNote.text || "";
 
@@ -1821,7 +1825,8 @@ exports.notifyTeamOnInternalMention = functions.firestore
 
               if (emailsToSend.length > 0) {
               const fromEmail = process.env.SMTP_FROM || "support@paniscope.fr";
-              const ticketSubject = afterData.subject || "Sans objet";
+              const ticketSnap = await db.collection("tickets").doc(ticketId).get();
+              const ticketSubject = (ticketSnap.exists && ticketSnap.data().subject) || "Sans objet";
               
               // Clean up the text so that @[Name](UID) becomes @Name in the email body
               const cleanMessageText = messageText.replace(/@\[([^\]]+)\](?:\(([^)]+)\))?/g, "@$1");
