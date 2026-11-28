@@ -38,7 +38,8 @@ export default function ManagerTicketDetailPage() {
     
     // Auto-select tab based on URL query parameter
     const queryParams = new URLSearchParams(location.search);
-    const initialTab = queryParams.get('tab') === 'internal' ? 'internal' : 'client';
+    const requestedTab = queryParams.get('tab');
+    const initialTab = ['internal', 'ai'].includes(requestedTab) ? requestedTab : 'client';
     const [activeTab, setActiveTab] = useState(initialTab);
     
     const [developers, setDevelopers] = useState([]);

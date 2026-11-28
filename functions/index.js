@@ -188,7 +188,7 @@ exports.notifyManagersOnNewTicket = functions.firestore
           <p><a href="${ticketUrl}">Répondre depuis l'application</a></p>
         `.trim();
 
-        await axios.post(
+        const matrixResponse = await axios.post(
           `${matrixServer}/_matrix/client/v3/rooms/${encodeURIComponent(matrixRoomId)}/send/m.room.message`,
           {
             msgtype: "m.text",
@@ -204,6 +204,19 @@ exports.notifyManagersOnNewTicket = functions.firestore
           }
         );
         console.log(`✅ Notification Matrix envoyée avec succès pour le ticket ${ticketId}`);
+
+        // Mémorise l'identifiant du message pour y rattacher l'analyse IA (voir aiAnalysis.js).
+        // Partie privée du ticket : réservée au personnel, jamais lisible par un client.
+        try {
+          if (matrixResponse.data && matrixResponse.data.event_id) {
+            await db.doc(`tickets/${ticketId}/private/matrix`).set({
+              eventId: matrixResponse.data.event_id,
+              roomId: matrixRoomId,
+            });
+          }
+        } catch (saveError) {
+          console.error(`⚠️ Identifiant du message Matrix non mémorisé pour le ticket ${ticketId} :`, saveError.message);
+        }
       } catch (matrixError) {
         const errMsg = matrixError.response ? JSON.stringify(matrixError.response.data) : matrixError.message;
         console.error(`❌ Erreur lors de l'envoi de la notification Matrix pour le ticket ${ticketId} :`, errMsg);

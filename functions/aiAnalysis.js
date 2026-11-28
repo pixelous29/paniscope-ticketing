@@ -53,6 +53,99 @@ const findRun = async (runId) => {
   return snap.exists ? snap : null;
 };
 
+const APP_BASE_URL = (process.env.APP_BASE_URL || "https://support.paniscope.fr").replace(/\/+$/, "");
+
+const escapeHtml = (value) => String(value || "")
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+
+// Raccourcit un texte en coupant de préférence à la fin d'une phrase.
+const shorten = (text, max) => {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const lastSentence = cut.lastIndexOf(". ");
+  return lastSentence > max * 0.5 ? cut.slice(0, lastSentence + 1) : `${cut.replace(/\s+\S*$/, "")}…`;
+};
+
+const MATRIX_LABELS = {
+  category: { bug: "Bug", evolution: "Évolution", question: "Question d'usage", configuration: "Configuration", autre: "Autre" },
+  severity: { critique: "critique", haute: "haute", normale: "normale", faible: "faible" },
+  confidence: { low: "faible", medium: "moyenne", high: "élevée" },
+  fixTarget: {
+    "souche": "à faire sur le souche",
+    "client": "à faire dans le dépôt du client",
+    "fetch-souche": "déjà corrigé dans le souche, à récupérer par fetch",
+    "aucun": "aucun correctif de code",
+  },
+};
+
+// Résumé court de l'analyse pour le salon Matrix : jamais de code ni de diff (le détail est dans l'application).
+function buildMatrixSummary(ticketId, result) {
+  const label = (group, key) => MATRIX_LABELS[group][key] || key || "?";
+  const headline = `${label("category", result.category)} · gravité ${label("severity", result.severity)} · confiance ${label("confidence", result.confidence)}`;
+  const cause = shorten(result.probableCause, 380);
+  const fix = shorten(result.fix && result.fix.explanation, 220);
+  const mainFile = Array.isArray(result.files) && result.files[0] ? result.files[0].path : null;
+  const url = `${APP_BASE_URL}/manager/ticket/${encodeURIComponent(ticketId)}?tab=ai`;
+
+  const body = [
+    `🤖 Analyse IA du ticket #${ticketId}`,
+    headline,
+    `Cause : ${cause}`,
+    mainFile ? `Fichier principal : ${mainFile}` : null,
+    `Correctif : ${label("fixTarget", result.fix && result.fix.target)}${fix ? ` - ${fix}` : ""}`,
+    `Détail complet : ${url}`,
+  ].filter(Boolean).join("\n");
+
+  const html = [
+    `<strong>🤖 Analyse IA du ticket #${escapeHtml(ticketId)}</strong>`,
+    escapeHtml(headline),
+    `<strong>Cause :</strong> ${escapeHtml(cause)}`,
+    mainFile ? `<strong>Fichier principal :</strong> <code>${escapeHtml(mainFile)}</code>` : null,
+    `<strong>Correctif :</strong> ${escapeHtml(label("fixTarget", result.fix && result.fix.target))}${fix ? ` - ${escapeHtml(fix)}` : ""}`,
+    `<a href="${escapeHtml(url)}">Détail complet dans l'application</a>`,
+  ].filter(Boolean).join("<br>");
+
+  return { body, html };
+}
+
+/**
+ * Poste le résumé d'une analyse réussie dans le salon Matrix de l'équipe, en réponse (fil de discussion)
+ * au message du ticket quand son identifiant a été mémorisé (tickets/{id}/private/matrix).
+ * Ne lève jamais d'erreur : un problème Matrix ne doit pas empêcher l'enregistrement de l'analyse.
+ */
+async function postAnalysisToMatrix(ticketId, result) {
+  const server = String(process.env.MATRIX_HOMESERVER_URL || "https://mtxdev.paniscope.fr").replace(/\/+$/, "");
+  const token = process.env.MATRIX_ACCESS_TOKEN;
+  if (!token) return;
+  try {
+    const matrixDoc = await db.doc(`tickets/${ticketId}/private/matrix`).get();
+    const root = matrixDoc.exists ? matrixDoc.data() : {};
+    const roomId = root.roomId || process.env.MATRIX_ROOM_ID;
+    if (!roomId) return;
+
+    const { body, html } = buildMatrixSummary(ticketId, result);
+    const content = { msgtype: "m.text", body, format: "org.matrix.custom.html", formatted_body: html };
+    if (root.eventId) {
+      content["m.relates_to"] = {
+        "rel_type": "m.thread",
+        "event_id": root.eventId,
+        "is_falling_back": true,
+        "m.in_reply_to": { event_id: root.eventId },
+      };
+    }
+    await axios.post(
+      `${server}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message`,
+      content,
+      { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, timeout: 10000 },
+    );
+    console.log(`[IA] Analyse du ticket ${ticketId} postée dans le salon Matrix${root.eventId ? " (en réponse au ticket)" : ""}.`);
+  } catch (error) {
+    const detail = error.response ? JSON.stringify(error.response.data) : error.message;
+    console.error(`[IA] Envoi Matrix impossible pour le ticket ${ticketId} :`, detail);
+  }
+}
+
 // Crée une analyse « en attente » puis déclenche le pipeline GitLab avec le seul identifiant.
 async function startAnalysis(ticketId, trigger, requestedBy, runRef = analysesRef(ticketId).doc()) {
   const runId = externalRunId(ticketId, runRef.id);
@@ -218,5 +311,8 @@ exports.aiAnalysisResult = functions.https.onRequest(async (req, res) => {
   if (body.status === "done" && body.result && typeof body.result === "object") update.result = body.result;
 
   await runDoc.ref.update(update);
+  if (update.status === "done" && update.result) {
+    await postAnalysisToMatrix(runDoc.data().ticketId, update.result);
+  }
   return res.json({ status: "ok" });
 });
