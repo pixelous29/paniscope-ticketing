@@ -5,7 +5,7 @@ import { Accordion, Alert, Badge, Button, Spinner } from 'react-bootstrap';
 import toast from 'react-hot-toast';
 import { db } from '../../firebaseConfig';
 import { useAuth } from '../../hooks/useAuth';
-import { AI_LABELS, formatRunDate } from '../../utils/aiAnalysis';
+import { AI_LABELS, cleanAiText, formatRunDate } from '../../utils/aiAnalysis';
 
 // Couples fond + texte explicites (règle de contraste du projet)
 const PANEL = { backgroundColor: '#f8f9fa', color: '#212529' };
@@ -30,7 +30,7 @@ function AnalysisResult({ run }) {
         <Badge bg="light" className="text-dark border">Confiance : {AI_LABELS.confidence[r.confidence] || r.confidence}</Badge>
       </div>
 
-      <Section title="Résumé">{r.summary}</Section>
+      <Section title="Résumé">{cleanAiText(r.summary)}</Section>
 
       {run.repos?.length > 0 && (
         <Section title="Code analysé">
@@ -45,7 +45,7 @@ function AnalysisResult({ run }) {
         </Section>
       )}
 
-      <Section title="Cause probable">{r.probableCause}</Section>
+      <Section title="Cause probable">{cleanAiText(r.probableCause)}</Section>
 
       {r.files?.length > 0 && (
         <Section title="Fichiers concernés">
@@ -55,7 +55,7 @@ function AnalysisResult({ run }) {
                 {f.url
                   ? <a href={f.url} target="_blank" rel="noreferrer"><code>{f.path}</code></a>
                   : <code>{f.path}</code>}
-                {f.lines && <span className="text-muted"> (l. {f.lines})</span>} : {f.why}
+                {f.lines && <span className="text-muted"> (l. {f.lines})</span>} : {cleanAiText(f.why)}
               </li>
             ))}
           </ul>
@@ -63,17 +63,17 @@ function AnalysisResult({ run }) {
       )}
 
       <Section title={`Correctif : ${AI_LABELS.fixTarget[r.fix?.target] || r.fix?.target}`}>
-        <p className="mb-2" style={{ whiteSpace: 'pre-line' }}>{r.fix?.explanation}</p>
+        <p className="mb-2" style={{ whiteSpace: 'pre-line' }}>{cleanAiText(r.fix?.explanation)}</p>
         {r.fix?.diff && <pre className="p-3 rounded" style={CODE}>{r.fix.diff}</pre>}
       </Section>
 
       {r.questionsForClient?.length > 0 && (
         <Section title="Questions à poser au client">
-          <ul className="mb-0">{r.questionsForClient.map((q, i) => <li key={i}>{q}</li>)}</ul>
+          <ul className="mb-0">{r.questionsForClient.map((q, i) => <li key={i}>{cleanAiText(q)}</li>)}</ul>
         </Section>
       )}
 
-      {r.screenshotsNotes && <Section title="Captures d'écran">{r.screenshotsNotes}</Section>}
+      {r.screenshotsNotes && <Section title="Captures d'écran">{cleanAiText(r.screenshotsNotes)}</Section>}
     </div>
   );
 }

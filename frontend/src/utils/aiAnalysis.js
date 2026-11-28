@@ -29,6 +29,12 @@ export const AI_LABELS = {
   },
 };
 
+// Les textes de l'IA sont affichés tels quels : l'IA écrit parfois « \n » (antislash + n) au lieu d'un
+// vrai retour à la ligne, et du Markdown (**gras**). Utile aussi pour les anciennes analyses.
+export const cleanAiText = (value) => (typeof value === 'string'
+  ? value.replace(/\\n/g, '\n').replace(/\*\*/g, '')
+  : value);
+
 export const formatRunDate = (value) => {
   const date = value?.toDate ? value.toDate() : value ? new Date(value) : null;
   return date ? date.toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '';

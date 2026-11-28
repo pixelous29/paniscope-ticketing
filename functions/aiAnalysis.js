@@ -60,7 +60,7 @@ const escapeHtml = (value) => String(value || "")
 
 // Raccourcit un texte en coupant de préférence à la fin d'une phrase.
 const shorten = (text, max) => {
-  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  const clean = String(text || "").replace(/\\n/g, " ").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
   if (clean.length <= max) return clean;
   const cut = clean.slice(0, max);
   const lastSentence = cut.lastIndexOf(". ");
