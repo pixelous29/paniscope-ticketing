@@ -17,6 +17,7 @@ import ImageModal from '../../components/shared/ImageModal';
 import MessageBubble from '../../components/shared/MessageBubble';
 import MentionTextarea from '../../components/shared/MentionTextarea';
 import toast from 'react-hot-toast';
+import { useTicketWithInternalNotes, addInternalNote } from '../../utils/internalNotes';
 
 const priorityVariant = { 'Critique': 'danger', 'Haute': 'warning', 'Normale': 'success', 'Faible': 'secondary' };
 
@@ -25,7 +26,8 @@ export default function ManagerTicketDetailPage() {
     const location = useLocation();
     const navigate = useNavigate();
     const { currentUser } = useAuth();
-    const [ticket, setTicket] = useState(null);
+    const [ticketData, setTicket] = useState(null);
+    const ticket = useTicketWithInternalNotes(ticketId, ticketData);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [replyText, setReplyText] = useState('');
@@ -274,7 +276,6 @@ export default function ManagerTicketDetailPage() {
 
     const handleLinkClient = async (client) => {
         showConfirmation('Associer ce client', `Voulez-vous vraiment associer le client ${client.name} à ce ticket ?`, async () => {
-            const docRef = doc(db, "tickets", ticketId);
             try {
                 const linkMessage = {
                     text: `🔗 Client associé au ticket : ${client.name}`,
@@ -282,14 +283,13 @@ export default function ManagerTicketDetailPage() {
                     displayName: 'Système',
                     timestamp: new Date()
                 };
-                
-                await updateDoc(docRef, { 
+
+                await addInternalNote(ticketId, linkMessage, {
                     clientUid: client.id,
                     clientEmail: client.email,
                     clientName: client.name,
                     companyDomain: client.companyDomain,
-                    lastUpdate: serverTimestamp(),
-                    internalNotes: arrayUnion(linkMessage)
+                    lastUpdate: serverTimestamp()
                 });
                 
                 toast.success('Client associé avec succès');
@@ -382,7 +382,6 @@ export default function ManagerTicketDetailPage() {
         if (internalNoteText.trim() === '' && noteImages.length === 0) return;
 
         setIsNoteSubmitting(true);
-        const docRef = doc(db, "tickets", ticketId);
         let attachmentUrls = [];
 
         try {
@@ -416,8 +415,7 @@ export default function ManagerTicketDetailPage() {
                 };
             }
 
-            await updateDoc(docRef, {
-                internalNotes: arrayUnion(newInternalNote),
+            await addInternalNote(ticketId, newInternalNote, {
                 hasNewDeveloperMessage: false,
                 hasNewManagerMessage: true,
                 managerLastReadTimestamp: new Date() // auto mark our own as read

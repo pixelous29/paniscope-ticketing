@@ -8,6 +8,7 @@ import { db, storage } from '../../firebaseConfig';
 import { useAuth } from '../../hooks/useAuth';
 import MentionTextarea from './MentionTextarea';
 import MultiImageUpload from './MultiImageUpload';
+import { saveInternalNotes } from '../../utils/internalNotes';
 
 // Cache en mémoire pour réduire les appels Firestore inutiles aux profils
 const userProfileCache = {};
@@ -119,7 +120,11 @@ export default function MessageBubble({ msg, renderImages, ticket, isNew, onVisi
             const newArray = [...originArray];
             newArray[msgIndex] = targetMsg;
             
-            await updateDoc(docRef, { [arrayName]: newArray });
+            if (arrayName === 'internalNotes') {
+                await saveInternalNotes(ticket.id, newArray);
+            } else {
+                await updateDoc(docRef, { [arrayName]: newArray });
+            }
             setIsEditing(false);
         } catch (err) {
             console.error("Erreur lors de la modification:", err);
@@ -383,7 +388,11 @@ export default function MessageBubble({ msg, renderImages, ticket, isNew, onVisi
         newArray[msgIndex] = targetMsg;
         
         try {
-            await updateDoc(docRef, { [arrayName]: newArray });
+            if (arrayName === 'internalNotes') {
+                await saveInternalNotes(ticket.id, newArray);
+            } else {
+                await updateDoc(docRef, { [arrayName]: newArray });
+            }
         } catch (err) {
             console.error("Erreur lors de l'ajout de la réaction:", err);
             if (err.code !== 'permission-denied') {
