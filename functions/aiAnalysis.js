@@ -14,6 +14,8 @@ const { FieldValue } = require("firebase-admin/firestore");
 
 const db = admin.firestore();
 const STALE_RUN_MS = 30 * 60 * 1000; // une analyse « en cours » depuis plus de 30 min est considérée échouée
+const STALE_ERROR = "Analyse sans réponse depuis plus de 30 minutes (serveur GitLab arrêté ou pipeline bloqué ?).";
+const WATCHDOG_WINDOW_MS = 48 * 60 * 60 * 1000; // tickets surveillés par aiAnalysisWatchdog
 
 const analysesRef = (ticketId) => db.collection("tickets").doc(ticketId).collection("aiAnalyses");
 
@@ -109,12 +111,29 @@ function buildMatrixSummary(ticketId, result) {
   return { body, html };
 }
 
+// Alerte courte quand une analyse échoue : l'équipe doit le savoir sans ouvrir l'application.
+function buildMatrixFailure(ticketId, error) {
+  const reason = shorten(error, 300) || "raison inconnue";
+  const url = `${APP_BASE_URL}/manager/ticket/${encodeURIComponent(ticketId)}?tab=ai`;
+  const body = [
+    `⚠️ Analyse IA du ticket #${ticketId} en échec`,
+    `Raison : ${reason}`,
+    `Relancer depuis l'onglet Analyse IA : ${url}`,
+  ].join("\n");
+  const html = [
+    `<strong>⚠️ Analyse IA du ticket #${escapeHtml(ticketId)} en échec</strong>`,
+    `<strong>Raison :</strong> ${escapeHtml(reason)}`,
+    `<a href="${escapeHtml(url)}">Relancer depuis l'onglet Analyse IA</a>`,
+  ].join("<br>");
+  return { body, html };
+}
+
 /**
- * Poste le résumé d'une analyse réussie dans le salon Matrix de l'équipe, en réponse (fil de discussion)
- * au message du ticket quand son identifiant a été mémorisé (tickets/{id}/private/matrix).
+ * Poste un message dans le salon Matrix de l'équipe, en réponse (fil de discussion) au message du ticket
+ * quand son identifiant a été mémorisé (tickets/{id}/private/matrix).
  * Ne lève jamais d'erreur : un problème Matrix ne doit pas empêcher l'enregistrement de l'analyse.
  */
-async function postAnalysisToMatrix(ticketId, result) {
+async function postToMatrix(ticketId, { body, html }) {
   const server = String(process.env.MATRIX_HOMESERVER_URL || "https://mtxdev.paniscope.fr").replace(/\/+$/, "");
   const token = process.env.MATRIX_ACCESS_TOKEN;
   if (!token) return;
@@ -124,7 +143,6 @@ async function postAnalysisToMatrix(ticketId, result) {
     const roomId = root.roomId || process.env.MATRIX_ROOM_ID;
     if (!roomId) return;
 
-    const { body, html } = buildMatrixSummary(ticketId, result);
     const content = { msgtype: "m.text", body, format: "org.matrix.custom.html", formatted_body: html };
     if (root.eventId) {
       content["m.relates_to"] = {
@@ -139,11 +157,19 @@ async function postAnalysisToMatrix(ticketId, result) {
       content,
       { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, timeout: 10000 },
     );
-    console.log(`[IA] Analyse du ticket ${ticketId} postée dans le salon Matrix${root.eventId ? " (en réponse au ticket)" : ""}.`);
+    console.log(`[IA] Message du ticket ${ticketId} posté dans le salon Matrix${root.eventId ? " (en réponse au ticket)" : ""}.`);
   } catch (error) {
     const detail = error.response ? JSON.stringify(error.response.data) : error.message;
     console.error(`[IA] Envoi Matrix impossible pour le ticket ${ticketId} :`, detail);
   }
+}
+
+const postAnalysisToMatrix = (ticketId, result) => postToMatrix(ticketId, buildMatrixSummary(ticketId, result));
+
+// Marque une analyse en échec et prévient l'équipe dans le salon.
+async function failRun(runRef, ticketId, error) {
+  await runRef.update({ status: "failed", error, finishedAt: FieldValue.serverTimestamp() });
+  await postToMatrix(ticketId, buildMatrixFailure(ticketId, error));
 }
 
 // Crée une analyse « en attente » puis déclenche le pipeline GitLab avec le seul identifiant.
@@ -163,14 +189,14 @@ async function startAnalysis(ticketId, trigger, requestedBy, runRef = analysesRe
   const projectId = process.env.GITLAB_ANALYST_PROJECT_ID;
   const token = process.env.GITLAB_TRIGGER_TOKEN;
   if (!baseUrl || !projectId || !token) {
-    await runRef.update({ status: "failed", error: "Configuration GitLab incomplète côté outil de tickets." });
+    await failRun(runRef, ticketId, "Configuration GitLab incomplète côté outil de tickets.");
     return runId;
   }
 
   try {
     const params = new URLSearchParams({
       "token": token,
-      "ref": process.env.GITLAB_ANALYST_REF || "develop",
+      "ref": process.env.GITLAB_ANALYST_REF || "main",
       "variables[RUN_ID]": runId,
       "variables[TICKET_ID]": ticketId,
     });
@@ -178,7 +204,7 @@ async function startAnalysis(ticketId, trigger, requestedBy, runRef = analysesRe
     await runRef.update({ pipelineUrl: data.web_url || null });
   } catch (error) {
     console.error(`[IA] Déclenchement du pipeline impossible (ticket ${ticketId}) :`, error.message);
-    await runRef.update({ status: "failed", error: `Déclenchement du pipeline impossible : ${error.message}` });
+    await failRun(runRef, ticketId, `Déclenchement du pipeline impossible : ${error.message}`);
   }
   return runId;
 }
@@ -221,7 +247,7 @@ exports.requestAiAnalysis = functions.https.onCall(async (data, context) => {
   for (const run of pending.docs) {
     const createdAt = run.data().createdAt;
     if (createdAt && Date.now() - createdAt.toMillis() > STALE_RUN_MS) {
-      await run.ref.update({ status: "failed", error: "Analyse sans réponse depuis plus de 30 minutes." });
+      await failRun(run.ref, ticketId, STALE_ERROR);
     } else {
       throw new functions.https.HttpsError("already-exists", "Une analyse est déjà en cours sur ce ticket.");
     }
@@ -313,6 +339,35 @@ exports.aiAnalysisResult = functions.https.onRequest(async (req, res) => {
   await runDoc.ref.update(update);
   if (update.status === "done" && update.result) {
     await postAnalysisToMatrix(runDoc.data().ticketId, update.result);
+  } else if (update.status === "failed") {
+    await postToMatrix(runDoc.data().ticketId, buildMatrixFailure(runDoc.data().ticketId, update.error));
   }
   return res.json({ status: "ok" });
 });
+
+/**
+ * Toutes les 30 minutes : une analyse restée « en attente » ou « en cours » plus de 30 minutes
+ * (serveur GitLab arrêté, pipeline bloqué…) est marquée en échec et signalée dans le salon.
+ * Ne regarde que les tickets des dernières 48 h (les analyses automatiques), sans index Firestore supplémentaire ;
+ * une relance manuelle sur un ancien ticket est vérifiée au clic suivant (requestAiAnalysis).
+ */
+exports.aiAnalysisWatchdog = functions.pubsub
+  .schedule("every 30 minutes")
+  .timeZone("Europe/Paris")
+  .onRun(async () => {
+    const since = new Date(Date.now() - WATCHDOG_WINDOW_MS);
+    const tickets = await db.collection("tickets").where("submittedAt", ">=", since).get();
+    let stale = 0;
+    for (const ticket of tickets.docs) {
+      const pending = await analysesRef(ticket.id).where("status", "in", ["queued", "running"]).get();
+      for (const run of pending.docs) {
+        const createdAt = run.data().createdAt;
+        if (createdAt && Date.now() - createdAt.toMillis() > STALE_RUN_MS) {
+          await failRun(run.ref, ticket.id, STALE_ERROR);
+          stale++;
+        }
+      }
+    }
+    if (stale > 0) console.log(`[IA] ${stale} analyse(s) bloquée(s) marquée(s) en échec.`);
+    return null;
+  });
