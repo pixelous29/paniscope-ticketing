@@ -2214,5 +2214,5 @@ exports.createTicketFromPani = functions.https.onRequest(async (req, res) => {
   }
 });
 
-// Analyse IA des tickets (voir aiAnalysis.js et implementation_plan.md)
-Object.assign(exports, require("./aiAnalysis"));
+// Analyse IA des tickets désactivée (voir aiAnalysis.js et implementation_plan.md)
+// Object.assign(exports, require("./aiAnalysis"));

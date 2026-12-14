@@ -6,8 +6,6 @@ import toast from 'react-hot-toast';
 import { Building, Globe, Upload, Key, Copy, Check, User } from 'lucide-react';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { resizeImage } from '../../utils/imageResize';
-import CompanyReposEditor from './CompanyReposEditor';
-import { normalizeRepoPath } from '../../utils/companyRepos';
 
 export default function CompanyDomainModal({ show, onHide, user, onUpdate, temporaryPassword, onPasswordGenerated }) {
   const [loading, setLoading] = useState(false);
@@ -18,17 +16,6 @@ export default function CompanyDomainModal({ show, onHide, user, onUpdate, tempo
     companyDomain: '',
     companyLogoBase64: ''
   });
-  const [repos, setRepos] = useState([]);
-
-  const loadRepos = async (domain) => {
-    try {
-      const reposDoc = await getDoc(doc(db, 'companyRepos', domain));
-      setRepos(reposDoc.exists() ? (reposDoc.data().repos || []) : []);
-    } catch (error) {
-      console.error('Erreur lors du chargement des dépôts:', error);
-      setRepos(null); // Ne pas écraser des dépôts qu'on n'a pas pu lire
-    }
-  };
 
   const handleGenerateTemporaryPassword = async () => {
     if (!user) return;
@@ -71,7 +58,6 @@ export default function CompanyDomainModal({ show, onHide, user, onUpdate, tempo
           companyDomain: '',
           companyLogoBase64: ''
         });
-        setRepos([]);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -80,7 +66,6 @@ export default function CompanyDomainModal({ show, onHide, user, onUpdate, tempo
   const fetchCompanyData = async (domain) => {
     try {
       setLoading(true);
-      await loadRepos(domain);
       const companyDoc = await getDoc(doc(db, 'companies', domain));
       if (companyDoc.exists()) {
         const data = companyDoc.data();
@@ -114,7 +99,6 @@ export default function CompanyDomainModal({ show, onHide, user, onUpdate, tempo
     
     // Si un domaine est saisi, on tente de voir si une boîte existe déjà pour préremplir le logo/nom
     if (domain.includes('.')) {
-        loadRepos(domain);
         try {
             const companyDoc = await getDoc(doc(db, 'companies', domain));
             if (companyDoc.exists()) {
@@ -161,14 +145,6 @@ export default function CompanyDomainModal({ show, onHide, user, onUpdate, tempo
             logoBase64: formData.companyLogoBase64,
             updatedAt: new Date()
         }, { merge: true });
-
-        // Dépôts GitLab de la société (collection réservée au personnel)
-        if (repos) await setDoc(doc(db, 'companyRepos', domain), {
-            repos: repos
-              .map(repo => ({ ...repo, path: normalizeRepoPath(repo.path) }))
-              .filter(repo => repo.path),
-            updatedAt: new Date()
-        });
       }
 
       // 2. Mise à jour de l'utilisateur
@@ -286,10 +262,6 @@ export default function CompanyDomainModal({ show, onHide, user, onUpdate, tempo
                     </div>
                 </div>
               </Form.Group>
-          )}
-
-          {formData.companyDomain && repos && (
-            <CompanyReposEditor repos={repos} onChange={setRepos} />
           )}
 
           <hr className="my-4" />

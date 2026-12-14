@@ -18,7 +18,6 @@ import ImageModal from '../../components/shared/ImageModal';
 import MessageBubble from '../../components/shared/MessageBubble';
 import MentionTextarea from '../../components/shared/MentionTextarea';
 import toast from 'react-hot-toast';
-import AiAnalysisTab from '../../components/shared/AiAnalysisTab';
 import { useTicketWithInternalNotes, addInternalNote } from '../../utils/internalNotes';
 
 const priorityVariant = { 'Critique': 'danger', 'Haute': 'warning', 'Normale': 'success', 'Faible': 'secondary' };
@@ -132,7 +131,7 @@ export default function DeveloperTicketDetailPage() {
     // Auto-select tab based on URL query parameter
     const queryParams = new URLSearchParams(location.search);
     const requestedTab = queryParams.get('tab');
-    const initialTab = ['client', 'ai'].includes(requestedTab) ? requestedTab : 'internal';
+    const initialTab = requestedTab === 'client' ? 'client' : 'internal';
     const [activeTab, setActiveTab] = useState(initialTab);
 
     const [localLastRead, setLocalLastRead] = useState(null);
@@ -767,11 +766,6 @@ export default function DeveloperTicketDetailPage() {
                                         </>
                                     )}
                                 </div>
-                            </Tab>
-                            <Tab eventKey="ai" title={
-                                <span className="d-flex align-items-center justify-content-center py-2">🤖 Analyse IA</span>
-                            }>
-                                <AiAnalysisTab ticketId={ticketId} />
                             </Tab>
                         </Tabs>
                     </div>
